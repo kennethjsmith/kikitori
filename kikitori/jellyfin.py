@@ -12,6 +12,8 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
+from . import session
+
 CONFIG = Path.home() / ".config" / "kikitori" / "jellyfin.json"
 CACHE = Path(__file__).resolve().parent.parent / "data" / "cache"
 JAPANESE = {"jpn", "ja", "japanese"}
@@ -29,7 +31,7 @@ def load_config() -> dict:
 
 
 def save_config(cfg: dict):
-    CONFIG.parent.mkdir(parents=True, exist_ok=True)
+    session.private_dir(CONFIG.parent)
     CONFIG.write_text(json.dumps(cfg, indent=2))
     CONFIG.chmod(0o600)
     _client.cache_clear()

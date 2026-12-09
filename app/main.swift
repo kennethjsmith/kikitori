@@ -6,6 +6,16 @@ import WebKit
 
 let port = 8097
 let home = URL(string: "http://localhost:\(port)/")!
+// The server answers only requests that carry this run's secret, which it writes where only this account can
+// read it. The page load sends it in a header; the server answers with a cookie that covers everything after.
+let tokenFile = NSHomeDirectory() + "/.config/kikitori/token-\(port)"
+
+func signed(_ url: URL) -> URLRequest {
+    var req = URLRequest(url: url)
+    let token = (try? String(contentsOfFile: tokenFile, encoding: .utf8)) ?? ""
+    req.setValue(token.trimmingCharacters(in: .whitespacesAndNewlines), forHTTPHeaderField: "X-Kikitori-Token")
+    return req
+}
 
 func projectDir() -> String {
     if let p = Bundle.main.object(forInfoDictionaryKey: "StudyProjectDir") as? String { return p }
@@ -42,7 +52,7 @@ func startServer() {
 // App events (full screen, minimize, web view crashes) go to the server's event log (logs/server.log)
 // next to the player's own events.
 func logEvent(_ detail: String) {
-    var req = URLRequest(url: URL(string: "http://localhost:\(port)/api/log")!)
+    var req = signed(URL(string: "http://localhost:\(port)/api/log")!)
     req.httpMethod = "POST"
     req.setValue("application/json", forHTTPHeaderField: "Content-Type")
     req.httpBody = try? JSONSerialization.data(withJSONObject: [
@@ -57,7 +67,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     var minimizeAfterFullScreen = false
     var fullscreenObserver: NSKeyValueObservation?
     var lastServerStart = Date.distantPast
+    var lastReauth = Date.distantPast
     var failedLoads = 0
+    var refused = false  // the last page load was turned away (old or missing secret)
 
     func applicationDidFinishLaunching(_ note: Notification) {
         buildMenu()
@@ -105,6 +117,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         connect()
     }
 
+    // The page to (re)load: the one showing, else the library.
+    func pageURL() -> URL {
+        if let url = web.url, url.host == "localhost" { return url }
+        return home
+    }
+
     // Load the app once the server answers, starting the server if it's down (again every 15s while it stays down).
     func connect() {
         DispatchQueue.global().async {
@@ -117,7 +135,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
                 if start { startServer() }
                 for _ in 0..<40 { if serverUp() { break }; Thread.sleep(forTimeInterval: 0.25) }
             }
-            DispatchQueue.main.async { self.web.load(URLRequest(url: home)) }
+            DispatchQueue.main.async { self.web.load(signed(self.pageURL())) }
         }
     }
 
@@ -129,8 +147,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     }
 
     // The page's full-screen button and F key use the window's own full screen in the app.
+    // "reauth": the server turned a request away, so it restarted with a new secret; load the page again with it.
     func userContentController(_ uc: WKUserContentController, didReceive message: WKScriptMessage) {
-        if message.body as? String == "toggleFullScreen" { window.toggleFullScreen(nil) }
+        switch message.body as? String {
+        case "toggleFullScreen": window.toggleFullScreen(nil)
+        case "reauth" where Date().timeIntervalSince(lastReauth) > 10:
+            lastReauth = Date()
+            logEvent("server restarted with a new secret; reloading")
+            connect()
+        default: break
+        }
     }
 
     func tellPageFullScreen() {
@@ -156,8 +182,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         return nil
     }
 
+    func webView(_ webView: WKWebView, decidePolicyFor response: WKNavigationResponse,
+                 decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
+        if response.isForMainFrame { refused = (response.response as? HTTPURLResponse)?.statusCode == 401 }
+        decisionHandler(.allow)
+    }
+
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        if webView.url?.host == "localhost" { failedLoads = 0; tellPageFullScreen() }
+        guard webView.url?.host == "localhost" else { return }
+        if refused { retry() } else { failedLoads = 0; tellPageFullScreen() }
     }
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) { retry() }
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) { retry() }
@@ -166,13 +199,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         if failedLoads == 6 {
             showStatus("Can't reach the Kikitori server yet; still trying.<br><br>Details: logs/server.log in the project folder")
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { self.connect() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + (failedLoads < 6 ? 1.5 : 10)) { self.connect() }
     }
 
     // A crashed web content process leaves a blank, dead window: note it and reload.
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         logEvent("web view process ended unexpectedly; reloading")
-        webView.reload()
+        webView.load(signed(pageURL()))
     }
 
     // ⌘M: macOS won't minimize a full-screen window, so leave full screen first, then minimize.
@@ -206,8 +239,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     func windowDidMiniaturize(_ n: Notification) { logEvent("minimized") }
     func windowDidDeminiaturize(_ n: Notification) { logEvent("restored from Dock") }
 
-    @objc func reload() { web.reload() }
-    @objc func goHome() { web.load(URLRequest(url: home)) }
+    @objc func reload() { web.load(signed(pageURL())) }
+    @objc func goHome() { web.load(signed(home)) }
 
     func buildMenu() {
         let main = NSMenu()

@@ -1,10 +1,24 @@
 #!/bin/zsh
-# Start the study player server (if it isn't running) and open it in the browser.
+# Start the server (if it isn't running) and open Kikitori in the browser:  kikitori [episode-id]
+# The server answers only requests carrying this run's secret, which only your account can read
+# (~/.config/kikitori/token-8097). The browser gets it from a page in that same private folder that
+# hands it to the server once; the secret never goes on a command line or into a URL.
 cd "${0:A:h}/.."
 PORT=8097
-if ! curl -s -o /dev/null "http://localhost:$PORT/api/episodes"; then
+DIR=~/.config/kikitori
+[[ ${1:-} =~ '^[A-Za-z0-9/_-]*$' ]] || { echo "usage: kikitori [episode-id]" >&2; exit 2; }
+up() { curl -sf -o /dev/null "http://localhost:$PORT/api/ping"; }
+if ! up; then
   mkdir -p logs
   nohup /opt/homebrew/bin/uv run python -m kikitori.server --port $PORT >> logs/server.log 2>&1 &
-  for i in {1..40}; do curl -s -o /dev/null "http://localhost:$PORT/api/episodes" && break; sleep 0.25; done
+  for i in {1..40}; do up && break; sleep 0.25; done
 fi
-open "http://localhost:$PORT/${1:+#$1}"
+TOKEN=$(<$DIR/token-$PORT) || { echo "Kikitori's server isn't running (see logs/server.log)" >&2; exit 1; }
+PAGE=$DIR/open-$PORT.html
+umask 077
+cat > $PAGE <<HTML
+<!DOCTYPE html><meta charset="utf-8"><title>Kikitori</title>
+<form method="post" action="http://localhost:$PORT/session${1:+#$1}"><input type="hidden" name="token" value="$TOKEN"></form>
+<script>document.forms[0].submit()</script>
+HTML
+open $PAGE

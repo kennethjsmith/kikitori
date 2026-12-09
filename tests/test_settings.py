@@ -32,8 +32,11 @@ class FakeJellyfin(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
 
+TOKEN = "test-token-for-this-run"
+
+
 def serve(handler):
-    httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    httpd = server.make_server(0, TOKEN) if handler is server.Handler else ThreadingHTTPServer(("127.0.0.1", 0), handler)
     httpd.seen = []
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     return httpd, f"http://127.0.0.1:{httpd.server_address[1]}"
@@ -62,7 +65,8 @@ class SettingsTest(unittest.TestCase):
 
     def post(self, body, headers=None):
         req = urllib.request.Request(self.app_url + "/api/settings", data=json.dumps(body).encode(), method="POST",
-                                     headers={"Content-Type": "application/json", **(headers or {})})
+                                     headers={"Content-Type": "application/json", "X-Kikitori-Token": TOKEN,
+                                              **(headers or {})})
         try:
             with urllib.request.urlopen(req, timeout=10) as r:
                 return r.status, json.loads(r.read())
@@ -116,7 +120,8 @@ class SettingsTest(unittest.TestCase):
         self.assertEqual(server.settings_update({}, {"url": self.other_url}).get("api_key"), None)
 
     def test_settings_page_never_returns_the_key(self):
-        with urllib.request.urlopen(self.app_url + "/api/settings", timeout=10) as r:
+        req = urllib.request.Request(self.app_url + "/api/settings", headers={"X-Kikitori-Token": TOKEN})
+        with urllib.request.urlopen(req, timeout=10) as r:
             body = r.read().decode()
         self.assertNotIn(self.KEY, body)
         self.assertTrue(json.loads(body)["has_key"])

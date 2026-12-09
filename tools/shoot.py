@@ -1,6 +1,7 @@
 """Screenshot the player at given times (real Chrome, so HEVC plays). For checking karaoke timing.
 
 usage: uv run python tools/shoot.py <episode-id> <out-dir> <t1> [t2 ...] [--hover WORD_INDEX] [--opts json]
+Sends the running server's secret (~/.config/kikitori/token-8097) with every request.
 """
 import argparse
 import json
@@ -18,10 +19,11 @@ ap.add_argument("--size", default="1600x900")
 a = ap.parse_args()
 a.out.mkdir(parents=True, exist_ok=True)
 W, H = map(int, a.size.split("x"))
+TOKEN = (Path.home() / ".config" / "kikitori" / "token-8097").read_text().strip()
 
 with sync_playwright() as p:
     b = p.chromium.launch(channel="chrome", headless=True, args=["--autoplay-policy=no-user-gesture-required"])
-    pg = b.new_page(viewport={"width": W, "height": H})
+    pg = b.new_page(viewport={"width": W, "height": H}, extra_http_headers={"X-Kikitori-Token": TOKEN})
     pg.add_init_script(f"localStorage.setItem('opts', JSON.stringify(Object.assign({{english:'always'}}, {a.opts})))")
     pg.goto(f"http://localhost:8097/#{a.ep}")
     pg.wait_for_function("document.querySelector('#video').readyState >= 2", timeout=30000)

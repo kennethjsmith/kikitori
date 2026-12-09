@@ -43,15 +43,17 @@ queues an episode (`kikitori/jobs.py`, progress in the Queue page, log in `logs/
 is kept in `data/progress.json`; finishing an episode marks it played in Jellyfin.
 
 The server listens only on this Mac (port 8097) and answers only its own pages, so other websites can't
-send it requests. The saved API key is only ever sent to the Jellyfin address it was saved with: to change
-the address in Settings, paste the key again. Other accounts on the same Mac can still reach the port
-(the library, the queue, your study tracks), so this is meant for a Mac you don't share with people you
-don't trust.
+send it requests. Other accounts on the same Mac can reach the port too, so every request must also carry
+a secret made fresh each time the server starts, saved in `~/.config/kikitori/token-8097`, which only your
+account can read (the folder is 0700, the file 0600). The app sends it when it loads the page and the
+server answers with a cookie for everything after; scripts send it in an `X-Kikitori-Token` header. Only
+`/api/ping` answers without it. The saved API key is only ever sent to the Jellyfin address it was saved
+with: to change the address in Settings, paste the key again.
 
 ## Command line
 
 ```sh
-bin/kikitori                 # start the server (if needed) and open http://localhost:8097
+bin/kikitori [episode-id]    # start the server (if needed) and open it in your browser, signed in
 bin/kikitori-add "/path/to/Show Name - S01E03 - Episode Title.mkv"
 ```
 
@@ -115,7 +117,7 @@ uv run python tools/shoot.py <episode-id> /tmp/shots 52.5 97.8 [--hover 3]   # s
 should be audible by the end, and not before the start. On a test episode: 100% not early, 88% fully
 audible by the end (misses are mostly transcription slips).
 
-Tests for the server's settings handling: `uv run python -m unittest discover -s tests -t .`
+Tests for the server's secret and settings handling: `uv run python -m unittest discover -s tests -t .`
 
 ## Contributing
 Ideas and fixes are welcome: open an issue first for anything big. Run the app and check a processed episode

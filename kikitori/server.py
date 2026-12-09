@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import hmac
 import json
 import mimetypes
 import re
@@ -17,7 +18,7 @@ from concurrent.futures import ThreadPoolExecutor
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from . import jellyfin
+from . import jellyfin, session
 from .jobs import Queue
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -276,19 +277,73 @@ class Handler(SimpleHTTPRequestHandler):
     def end_headers(self):
         if not self.path.startswith("/img/"):
             self.send_header("Cache-Control", "no-cache")
+        if getattr(self, "_give_cookie", False):
+            self._give_cookie = False
+            self.send_header("Set-Cookie", f"{session.COOKIE}={self.server.token}; Path=/; HttpOnly; SameSite=Strict")
         super().end_headers()
 
-    def _local_only(self) -> bool:
+    def _local_only(self, file_page=False) -> bool:
         """Answer only this app's own pages. Any website can make the browser send requests to localhost:
         checking Host stops DNS rebinding, and checking Origin stops other sites' requests (a POST to
-        /api/settings could otherwise point Jellyfin, and the saved API key, at someone else's server)."""
+        /api/settings could otherwise point Jellyfin, and the saved API key, at someone else's server).
+        file_page: also take a form from a local file (Origin "null"), which is how bin/kikitori signs a browser in."""
         port = str(self.server.server_address[1])
         host, _, hport = (self.headers.get("Host") or "").rpartition(":")
         origin = self.headers.get("Origin")
-        if host in LOCAL_HOSTS and hport == port and (origin is None or origin in {f"http://{h}:{port}" for h in LOCAL_HOSTS}):
+        ok_origins = {f"http://{h}:{port}" for h in LOCAL_HOSTS} | ({"null"} if file_page else set())
+        if host in LOCAL_HOSTS and hport == port and (origin is None or origin in ok_origins):
             return True
         self.send_error(403)
         return False
+
+    def _is_token(self, sent) -> bool:
+        token = self.server.token
+        return bool(token) and isinstance(sent, str) and hmac.compare_digest(sent.encode(), token.encode())
+
+    def _signed_in(self) -> bool:
+        """True if the request carries this run's secret (see session.py): in the X-Kikitori-Token header, or in
+        the cookie, which the reply to a request with the header hands out. Other accounts on this Mac can reach
+        the port but can't read the secret, so everything except /api/ping needs it."""
+        self._give_cookie = False
+        cookies = [v for k, _, v in (c.strip().partition("=") for c in (self.headers.get("Cookie") or "").split(";"))
+                   if k == session.COOKIE]
+        if any(self._is_token(v) for v in cookies):
+            return True
+        if self._is_token(self.headers.get(session.HEADER)):
+            self._give_cookie = True
+            return True
+        return False
+
+    def _refuse(self):
+        path = urllib.parse.urlparse(self.path).path
+        if path.startswith(("/api/", "/video/", "/img/")) or self.command != "GET":
+            return self._json({"error": "This request needs the Kikitori server's secret for this run"}, 401)
+        page = ("<!DOCTYPE html><meta charset=utf-8><title>Kikitori</title><body style='font:15px -apple-system,"
+                "sans-serif;background:#0d0f14;color:#9aa3b5;display:grid;place-items:center;height:90vh'>"
+                "<p>Open Kikitori from the Kikitori app, or with <code>bin/kikitori</code>.</p>").encode()
+        self.send_response(401)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(page)))
+        self.end_headers()
+        self.wfile.write(page)
+
+    def _sign_in(self):
+        """POST /session from the page bin/kikitori writes: a form with the secret. Answers with the cookie
+        and a page that moves on to the app (a navigation from this origin, so the SameSite cookie goes along)."""
+        try:
+            n = min(int(self.headers.get("Content-Length") or 0), 4096)
+        except ValueError:
+            n = 0
+        form = urllib.parse.parse_qs(self.rfile.read(n).decode("utf-8", "replace")) if n > 0 else {}
+        if not self._is_token((form.get("token") or [None])[0]):
+            return self._refuse()
+        page = b"<!DOCTYPE html><meta charset=utf-8><title>Kikitori</title><script>location.replace('/' + location.hash)</script>"
+        self._give_cookie = True
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(page)))
+        self.end_headers()
+        self.wfile.write(page)
 
     def _body(self):
         n = int(self.headers.get("Content-Length") or 0)
@@ -304,6 +359,15 @@ class Handler(SimpleHTTPRequestHandler):
         except urllib.error.URLError as e:
             return self._json({"error": f"Can't reach Jellyfin ({e.reason})"}, 502)
 
+    def do_HEAD(self):
+        if not self._local_only():
+            return
+        if not self._signed_in():
+            self.send_response(401)
+            self.send_header("Content-Length", "0")
+            return self.end_headers()
+        return super().do_HEAD()
+
     def do_GET(self):
         if not self._local_only():
             return
@@ -311,6 +375,8 @@ class Handler(SimpleHTTPRequestHandler):
         path, qs = url.path, urllib.parse.parse_qs(url.query)
         if path == "/api/ping":
             return self._json({"ok": True})
+        if not self._signed_in():
+            return self._refuse()
         if path == "/api/episodes":
             return self._json(with_played(study_items()))
         if path == "/api/settings":
@@ -360,9 +426,13 @@ class Handler(SimpleHTTPRequestHandler):
         return super().do_GET()
 
     def do_POST(self):
-        if not self._local_only():
-            return
         path = urllib.parse.urlparse(self.path).path
+        if not self._local_only(file_page=path == "/session"):
+            return
+        if path == "/session":
+            return self._sign_in()
+        if not self._signed_in():
+            return self._refuse()
         body = self._body()
         if path == "/api/log":
             log_event(body if isinstance(body, dict) else {})
@@ -412,6 +482,8 @@ class Handler(SimpleHTTPRequestHandler):
     def do_DELETE(self):
         if not self._local_only():
             return
+        if not self._signed_in():
+            return self._refuse()
         m = re.fullmatch(r"/api/queue/([0-9a-f]+)", urllib.parse.urlparse(self.path).path)
         if m:
             return self._json({"ok": QUEUE.remove(m[1])})
@@ -461,15 +533,34 @@ class Handler(SimpleHTTPRequestHandler):
             pass
 
 
+def make_server(port: int, token: str) -> ThreadingHTTPServer:
+    httpd = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    httpd.token = token
+    return httpd
+
+
+def start(port: int, folder: Path = session.DIR) -> ThreadingHTTPServer:
+    """Take the port, then save a new secret for it. In that order: a second copy started while one is
+    running fails on the port and leaves the running server's secret alone."""
+    httpd = make_server(port, "")
+    try:
+        httpd.token = session.write_token(session.token_file(httpd.server_address[1], folder))
+    except BaseException:
+        httpd.server_close()
+        raise
+    return httpd
+
+
 def main():
     global QUEUE
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", type=int, default=8097)
     a = ap.parse_args()
     mimetypes.add_type("text/javascript", ".js")
+    httpd = start(a.port)
     QUEUE = Queue()
-    print(f"Kikitori: http://localhost:{a.port}", flush=True)
-    ThreadingHTTPServer(("127.0.0.1", a.port), Handler).serve_forever()
+    print(f"Kikitori: http://localhost:{a.port} (secret in {session.token_file(a.port)})", flush=True)
+    httpd.serve_forever()
 
 
 if __name__ == "__main__":
