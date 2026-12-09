@@ -2,37 +2,62 @@
 // Starts the server if it isn't running (the server keeps running after the app quits so
 // queued episodes keep processing).
 import Cocoa
+import CryptoKit
 import WebKit
 
 let port = 8097
 let home = URL(string: "http://localhost:\(port)/")!
 // The server answers only requests that carry this run's secret, which it writes where only this account can
 // read it. The page load sends it in a header; the server answers with a cookie that covers everything after.
+// The secret goes only to a server that has just proved it knows it (whoAnswers): another account could have
+// taken the port while Kikitori's server wasn't running.
 let tokenFile = NSHomeDirectory() + "/.config/kikitori/token-\(port)"
+var serverTrusted = false  // the last check found our own server on the port
+
+func token() -> String {
+    ((try? String(contentsOfFile: tokenFile, encoding: .utf8)) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+}
 
 func signed(_ url: URL) -> URLRequest {
     var req = URLRequest(url: url)
-    let token = (try? String(contentsOfFile: tokenFile, encoding: .utf8)) ?? ""
-    req.setValue(token.trimmingCharacters(in: .whitespacesAndNewlines), forHTTPHeaderField: "X-Kikitori-Token")
+    req.setValue(token(), forHTTPHeaderField: "X-Kikitori-Token")
     return req
+}
+
+func hex<D: Sequence>(_ bytes: D) -> String where D.Element == UInt8 { bytes.map { String(format: "%02x", $0) }.joined() }
+
+enum Answerer { case mine, none, other }
+
+// Who answers on the port: our server (it returns an HMAC of a fresh random challenge under the secret, as
+// kikitori/session.py's proof() does), nothing, or something else, which must not be sent the secret.
+func whoAnswers() -> Answerer {
+    let challenge = hex((0..<32).map { _ in UInt8.random(in: 0...255) })
+    var req = URLRequest(url: URL(string: "http://localhost:\(port)/api/ping")!)
+    req.timeoutInterval = 1
+    req.setValue(challenge, forHTTPHeaderField: "X-Kikitori-Challenge")
+    let sem = DispatchSemaphore(value: 0)
+    var who = Answerer.other
+    URLSession.shared.dataTask(with: req) { data, resp, err in
+        defer { sem.signal() }
+        guard let http = resp as? HTTPURLResponse else {
+            if (err as? URLError)?.code == .cannotConnectToHost { who = .none }
+            return
+        }
+        guard http.statusCode == 200, let data,
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let got = json["proof"] as? String else { return }
+        let secret = token()
+        let want = HMAC<SHA256>.authenticationCode(for: Data("kikitori-proof:\(challenge)".utf8),
+                                                   using: SymmetricKey(data: Data(secret.utf8)))
+        if !secret.isEmpty && got == hex(want) { who = .mine }
+    }.resume()
+    _ = sem.wait(timeout: .now() + 2)
+    return who
 }
 
 func projectDir() -> String {
     if let p = Bundle.main.object(forInfoDictionaryKey: "StudyProjectDir") as? String { return p }
     return NSHomeDirectory() + "/Documents/workspace/kikitori"
-}
-
-func serverUp() -> Bool {
-    var req = URLRequest(url: URL(string: "http://localhost:\(port)/api/ping")!)
-    req.timeoutInterval = 0.5
-    let sem = DispatchSemaphore(value: 0)
-    var ok = false
-    URLSession.shared.dataTask(with: req) { _, resp, _ in
-        ok = (resp as? HTTPURLResponse)?.statusCode == 200
-        sem.signal()
-    }.resume()
-    _ = sem.wait(timeout: .now() + 1)
-    return ok
 }
 
 func startServer() {
@@ -52,6 +77,7 @@ func startServer() {
 // App events (full screen, minimize, web view crashes) go to the server's event log (logs/server.log)
 // next to the player's own events.
 func logEvent(_ detail: String) {
+    guard serverTrusted else { return }
     var req = signed(URL(string: "http://localhost:\(port)/api/log")!)
     req.httpMethod = "POST"
     req.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -123,19 +149,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         return home
     }
 
-    // Load the app once the server answers, starting the server if it's down (again every 15s while it stays down).
-    func connect() {
+    // Load the app (the page showing, or `url`) once our server answers, starting it if nothing is on the port
+    // (again every 15s while it stays down). Something else on the port gets nothing: not the secret, not a load.
+    func connect(to url: URL? = nil) {
         DispatchQueue.global().async {
-            if !serverUp() {
+            var who = whoAnswers()
+            if who == .none {
                 var start = false
                 DispatchQueue.main.sync {
                     start = Date().timeIntervalSince(self.lastServerStart) > 15
                     if start { self.lastServerStart = Date() }
                 }
                 if start { startServer() }
-                for _ in 0..<40 { if serverUp() { break }; Thread.sleep(forTimeInterval: 0.25) }
+                for _ in 0..<40 { who = whoAnswers(); if who != .none { break }; Thread.sleep(forTimeInterval: 0.25) }
             }
-            DispatchQueue.main.async { self.web.load(signed(self.pageURL())) }
+            DispatchQueue.main.async {
+                serverTrusted = who == .mine
+                switch who {
+                case .mine: self.web.load(signed(url ?? self.pageURL()))
+                case .none: self.retry()
+                case .other:
+                    self.showStatus("Something other than your Kikitori server is answering on port \(port), " +
+                        "so Kikitori isn't connecting to it.<br><br>Quit whatever is using the port " +
+                        "(an older Kikitori server counts), and Kikitori will connect by itself.")
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 5) { self.connect(to: url) }
+                }
+            }
         }
     }
 
@@ -205,7 +244,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     // A crashed web content process leaves a blank, dead window: note it and reload.
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         logEvent("web view process ended unexpectedly; reloading")
-        webView.load(signed(pageURL()))
+        connect()
     }
 
     // ⌘M: macOS won't minimize a full-screen window, so leave full screen first, then minimize.
@@ -239,8 +278,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     func windowDidMiniaturize(_ n: Notification) { logEvent("minimized") }
     func windowDidDeminiaturize(_ n: Notification) { logEvent("restored from Dock") }
 
-    @objc func reload() { web.load(signed(pageURL())) }
-    @objc func goHome() { web.load(signed(home)) }
+    @objc func reload() { connect() }
+    @objc func goHome() { connect(to: home) }
 
     func buildMenu() {
         let main = NSMenu()

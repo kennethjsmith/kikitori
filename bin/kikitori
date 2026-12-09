@@ -2,7 +2,8 @@
 # Start the server (if it isn't running) and open Kikitori in the browser:  kikitori [episode-id]
 # The server answers only requests carrying this run's secret, which only your account can read
 # (~/.config/kikitori/token-8097). The browser gets it from a page in that same private folder that
-# hands it to the server once; the secret never goes on a command line or into a URL.
+# hands it to the server once; the secret never goes on a command line or into a URL, and only to a server
+# that has just proved it knows it (kikitori/session.py), not to whatever else might have taken the port.
 cd "${0:A:h}/.."
 PORT=8097
 DIR=~/.config/kikitori
@@ -13,7 +14,8 @@ if ! up; then
   nohup /opt/homebrew/bin/uv run python -m kikitori.server --port $PORT >> logs/server.log 2>&1 &
   for i in {1..40}; do up && break; sleep 0.25; done
 fi
-TOKEN=$(<$DIR/token-$PORT) || { echo "Kikitori's server isn't running (see logs/server.log)" >&2; exit 1; }
+/opt/homebrew/bin/uv run python -m kikitori.session check $PORT || exit 1   # it says what's wrong
+TOKEN=$(<$DIR/token-$PORT) || exit 1
 PAGE=$DIR/open-$PORT.html
 umask 077
 cat > $PAGE <<HTML

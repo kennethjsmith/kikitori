@@ -2,6 +2,7 @@
 
 Run: .venv/bin/python -m unittest discover -s tests -t .
 """
+import json
 import os
 import socket
 import stat
@@ -10,6 +11,7 @@ import threading
 import unittest
 import urllib.parse
 from http.client import HTTPConnection
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from kikitori import jellyfin, server, session
@@ -172,15 +174,42 @@ class SecretFileTest(unittest.TestCase):
         self.assertEqual(elsewhere.read_text(), "keep")
 
     def test_server_takes_the_port_before_writing_a_new_secret(self):
-        httpd = server.start(0, self.dir)
-        self.addCleanup(httpd.server_close)
-        port = httpd.server_address[1]
+        servers = server.start(0, self.dir)
+        for httpd in servers:
+            self.addCleanup(httpd.server_close)
+        port = servers[0].server_address[1]
         path = session.token_file(port, self.dir)
-        self.assertEqual(path.read_text(), httpd.token)
+        self.assertEqual(path.read_text(), servers[0].token)
         # a second copy on the same port fails and leaves the running server's secret alone
         with self.assertRaises(OSError):
             server.start(port, self.dir)
-        self.assertEqual(path.read_text(), httpd.token)
+        self.assertEqual(path.read_text(), servers[0].token)
+
+    def test_server_holds_both_loopback_addresses(self):
+        servers = server.start(0, self.dir)
+        for httpd in servers:
+            self.addCleanup(httpd.server_close)
+        self.assertEqual(sorted(h.server_address[0] for h in servers), ["127.0.0.1", "::1"])
+        self.assertEqual(len({h.server_address[1] for h in servers}), 1)
+        self.assertEqual(len({h.token for h in servers}), 1)
+        # with the server up, nobody else can take ::1 on its port
+        other = socket.socket(socket.AF_INET6)
+        self.addCleanup(other.close)
+        with self.assertRaises(OSError):
+            other.bind(("::1", servers[0].server_address[1]))
+
+    def test_server_wont_start_beside_someone_on_ipv6_loopback(self):
+        squatter = socket.socket(socket.AF_INET6)
+        self.addCleanup(squatter.close)
+        squatter.bind(("::1", 0))
+        squatter.listen()
+        port = squatter.getsockname()[1]
+        with self.assertRaises(OSError):
+            server.start(port, self.dir)
+        self.assertFalse(session.token_file(port, self.dir).exists())  # and wrote no secret for it
+        free = socket.socket()  # its 127.0.0.1 half was let go again
+        self.addCleanup(free.close)
+        free.bind(("127.0.0.1", port))
 
     def test_settings_folder_is_private(self):
         saved = jellyfin.CONFIG
@@ -190,6 +219,104 @@ class SecretFileTest(unittest.TestCase):
         jellyfin.save_config({"url": "http://localhost:8096", "api_key": "k"})
         self.assertEqual(stat.S_IMODE(self.dir.stat().st_mode), 0o700)
         self.assertEqual(stat.S_IMODE(jellyfin.CONFIG.stat().st_mode), 0o600)
+
+
+class Impostor(BaseHTTPRequestHandler):
+    """Another program on the port: answers /api/ping its own way and remembers every header it was sent."""
+    reply = {"ok": True}
+    code = 200
+
+    def log_message(self, *a):
+        pass
+
+    def do_GET(self):
+        self.server.seen.append(dict(self.headers))
+        data = self.reply if isinstance(self.reply, bytes) else json.dumps(self.reply).encode()
+        self.send_response(self.code)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+
+class ProofTest(unittest.TestCase):
+    """Clients send the secret only to a server that has just proved it knows it."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+
+    def serve(self, servers):
+        for httpd in servers:
+            threading.Thread(target=httpd.serve_forever, daemon=True).start()
+            self.addCleanup(httpd.server_close)
+            self.addCleanup(httpd.shutdown)
+        return servers[0].server_address[1]
+
+    def impostor(self, host="127.0.0.1", port=0, **kw):
+        cls = type("I", (Impostor,), kw)
+        httpd = (server.V6Server if ":" in host else ThreadingHTTPServer)((host, port), cls)
+        httpd.seen = []
+        self.serve([httpd])
+        return httpd
+
+    def free_port(self):
+        s = socket.socket()
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+        s.close()
+        return port
+
+    def ping(self, port, challenge=None):
+        c = HTTPConnection("127.0.0.1", port, timeout=10)
+        c.request("GET", "/api/ping", headers={"Host": f"localhost:{port}",
+                                                **({session.CHALLENGE: challenge} if challenge else {})})
+        data = json.loads(c.getresponse().read())
+        c.close()
+        return data
+
+    def test_server_proves_it_knows_the_secret_without_giving_it_away(self):
+        servers = server.start(0, self.dir)
+        port, token = self.serve(servers), servers[0].token
+        a, b = self.ping(port, "a" * 64), self.ping(port, "b" * 64)
+        self.assertEqual(a["proof"], session.proof(token, "a" * 64))
+        self.assertNotEqual(a["proof"], b["proof"])
+        self.assertNotIn(token, json.dumps(a))
+        self.assertEqual(self.ping(port), {"ok": True})              # no challenge, no proof
+        self.assertEqual(self.ping(port, "x" * 129), {"ok": True})   # nor for an oversized one
+
+    def test_check_trusts_our_server(self):
+        port = self.serve(server.start(0, self.dir))
+        self.assertEqual(session.check(port, self.dir), "mine")
+
+    def test_check_finds_nothing_on_a_free_port(self):
+        self.assertEqual(session.check(self.free_port(), self.dir), "none")
+
+    def test_check_never_trusts_another_program(self):
+        replies = [{"ok": True}, {"ok": True, "proof": "0" * 64}, {"proof": None}, [], b"not json", b""]
+        for host in ("127.0.0.1", "::1"):
+            for reply in replies:
+                port = self.free_port()
+                session.write_token(session.token_file(port, self.dir))  # a secret from an earlier run
+                imp = self.impostor(host, port, reply=reply)
+                self.assertEqual(session.check(port, self.dir), "other", (host, reply))
+                self.assertTrue(imp.seen)
+                self.assertFalse([h for h in imp.seen if session.HEADER in h or "Cookie" in h])
+        imp = self.impostor(code=404)
+        self.assertEqual(session.check(imp.server_address[1], self.dir), "other")
+
+    def test_check_doesnt_trust_a_server_holding_another_runs_secret(self):
+        servers = server.start(0, self.dir)
+        port = self.serve(servers)
+        session.write_token(session.token_file(port, self.dir))  # the file now holds a different secret
+        self.assertEqual(session.check(port, self.dir), "other")
+
+    def test_command_line_exit_codes(self):
+        self.assertEqual(session.main(["nope"]), 64)
+        self.assertEqual(session.main(["check", "x"]), 64)
+        self.assertEqual(session.main(["check", str(self.free_port())]), 1)
+        imp = self.impostor()
+        self.assertEqual(session.main(["check", str(imp.server_address[1])]), 2)
 
 
 if __name__ == "__main__":

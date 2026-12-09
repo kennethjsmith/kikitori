@@ -5,11 +5,13 @@ HTTP Range support so video seeking works.
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import hmac
 import json
 import mimetypes
 import re
+import socket
 import threading
 import time
 import urllib.error
@@ -374,7 +376,11 @@ class Handler(SimpleHTTPRequestHandler):
         url = urllib.parse.urlparse(self.path)
         path, qs = url.path, urllib.parse.parse_qs(url.query)
         if path == "/api/ping":
-            return self._json({"ok": True})
+            # with a challenge, prove this server knows the secret so a client can trust it with the secret
+            challenge, ans = self.headers.get(session.CHALLENGE), {"ok": True}
+            if challenge and len(challenge) <= 128 and self.server.token:
+                ans["proof"] = session.proof(self.server.token, challenge)
+            return self._json(ans)
         if not self._signed_in():
             return self._refuse()
         if path == "/api/episodes":
@@ -533,22 +539,38 @@ class Handler(SimpleHTTPRequestHandler):
             pass
 
 
-def make_server(port: int, token: str) -> ThreadingHTTPServer:
-    httpd = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+class V6Server(ThreadingHTTPServer):
+    address_family = socket.AF_INET6
+
+
+def make_server(port: int, token: str, host: str = "127.0.0.1") -> ThreadingHTTPServer:
+    httpd = (V6Server if ":" in host else ThreadingHTTPServer)((host, port), Handler)
     httpd.token = token
     return httpd
 
 
-def start(port: int, folder: Path = session.DIR) -> ThreadingHTTPServer:
-    """Take the port, then save a new secret for it. In that order: a second copy started while one is
-    running fails on the port and leaves the running server's secret alone."""
-    httpd = make_server(port, "")
+def start(port: int, folder: Path = session.DIR) -> list[ThreadingHTTPServer]:
+    """Take the port on both loopback addresses, then save a new secret for it.
+
+    "localhost" means ::1 as well as 127.0.0.1 (::1 is tried first), so holding only one would let another
+    account answer for localhost:port on the other while this server runs. And the port comes first: a
+    second copy started while one is running fails here and leaves the running server's secret alone."""
+    servers = [make_server(port, "")]
     try:
-        httpd.token = session.write_token(session.token_file(httpd.server_address[1], folder))
+        port = servers[0].server_address[1]
+        try:
+            servers.append(make_server(port, "", "::1"))
+        except OSError as e:
+            if e.errno not in (errno.EADDRNOTAVAIL, errno.EAFNOSUPPORT):  # no IPv6 loopback: nobody can use it
+                raise
+        token = session.write_token(session.token_file(port, folder))
     except BaseException:
-        httpd.server_close()
+        for httpd in servers:
+            httpd.server_close()
         raise
-    return httpd
+    for httpd in servers:
+        httpd.token = token
+    return servers
 
 
 def main():
@@ -557,10 +579,12 @@ def main():
     ap.add_argument("--port", type=int, default=8097)
     a = ap.parse_args()
     mimetypes.add_type("text/javascript", ".js")
-    httpd = start(a.port)
+    servers = start(a.port)
     QUEUE = Queue()
     print(f"Kikitori: http://localhost:{a.port} (secret in {session.token_file(a.port)})", flush=True)
-    httpd.serve_forever()
+    for httpd in servers[1:]:
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    servers[0].serve_forever()
 
 
 if __name__ == "__main__":

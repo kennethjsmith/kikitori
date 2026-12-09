@@ -47,7 +47,12 @@ send it requests. Other accounts on the same Mac can reach the port too, so ever
 a secret made fresh each time the server starts, saved in `~/.config/kikitori/token-8097`, which only your
 account can read (the folder is 0700, the file 0600). The app sends it when it loads the page and the
 server answers with a cookie for everything after; scripts send it in an `X-Kikitori-Token` header. Only
-`/api/ping` answers without it. The saved API key is only ever sent to the Jellyfin address it was saved
+`/api/ping` answers without it. The server holds the port on both 127.0.0.1 and ::1 (`localhost` can mean
+either), and nothing sends the secret until the server on the port has answered a random challenge with an
+HMAC of it, so another account's program can't stand in for Kikitori, even one that took the port while
+Kikitori's server wasn't running. Scripts can check first: `uv run python -m kikitori.session check`
+(exit 0 means it's yours). In a browser the cookie also goes to other `localhost` ports you open, as
+cookies ignore ports, so on a shared Mac the app is the safer way to watch. The saved API key is only ever sent to the Jellyfin address it was saved
 with: to change the address in Settings, paste the key again.
 
 ## Command line

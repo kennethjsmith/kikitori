@@ -1,11 +1,16 @@
 """Screenshot the player at given times (real Chrome, so HEVC plays). For checking karaoke timing.
 
 usage: uv run python tools/shoot.py <episode-id> <out-dir> <t1> [t2 ...] [--hover WORD_INDEX] [--opts json]
-Sends the running server's secret (~/.config/kikitori/token-8097) with every request.
+Sends the running server's secret (~/.config/kikitori/token-8097) with every request, once the server has
+proved it knows it.
 """
 import argparse
 import json
+import sys
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from kikitori import session  # noqa: E402
 
 from playwright.sync_api import sync_playwright
 
@@ -19,7 +24,9 @@ ap.add_argument("--size", default="1600x900")
 a = ap.parse_args()
 a.out.mkdir(parents=True, exist_ok=True)
 W, H = map(int, a.size.split("x"))
-TOKEN = (Path.home() / ".config" / "kikitori" / "token-8097").read_text().strip()
+if session.main(["check", "8097"]) != 0:  # it says what's wrong
+    sys.exit(1)
+TOKEN = session.token_file(8097).read_text().strip()
 
 with sync_playwright() as p:
     b = p.chromium.launch(channel="chrome", headless=True, args=["--autoplay-policy=no-user-gesture-required"])
