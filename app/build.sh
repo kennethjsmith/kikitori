@@ -1,8 +1,9 @@
 #!/bin/zsh
 # Build "Kikitori.app", install it to ~/Applications, and add it to the Dock (once).
 set -e
-cd "${0:A:h}"
-PROJECT="${0:A:h:h}"
+APPDIR="${0:A:h}"   # resolve before cd: a relative $0 would resolve against the new folder
+PROJECT="${APPDIR:h}"
+cd "$APPDIR"
 OUT="build/Kikitori.app"
 DEST="$HOME/Applications/Kikitori.app"
 
