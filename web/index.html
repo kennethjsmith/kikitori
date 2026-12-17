@@ -2,9 +2,17 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Kikitori</title>
 <link rel="icon" href="icon.png">
+<!-- on a phone's Home Screen: its own icon, full screen, no browser bars -->
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icon-180.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Kikitori">
+<meta name="theme-color" content="#0d0f14">
 <link rel="stylesheet" href="player.css">
 <link rel="stylesheet" href="app.css">
 </head>
@@ -42,6 +50,7 @@
       <div class="topbar">
         <button id="back" title="Back to episodes">‹ Episodes</button>
         <div id="ep-title"></div>
+        <div class="tb-break"></div>
         <div class="spacer"></div>
         <button class="tog" data-opt="furigana" title="Furigana (K)">ふりがな</button>
         <button class="tog" data-opt="romaji" title="Romaji (R)">Romaji</button>

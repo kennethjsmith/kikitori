@@ -76,6 +76,31 @@ The server answers that name only when it's in `remote_hosts`, and still needs t
 from the main Mac over SSH each time the server starts, and keeps it only in memory. If the server isn't running, the
 app starts it over SSH (`bin/kikitori-server`). `Kikitori --check` says whether the server answers, without a window.
 
+### On a phone
+
+Phones can't fetch the secret over SSH, so they're signed in by Tailscale instead. List the Tailscale logins to let in,
+and point the Service at the server's private socket rather than the port:
+
+```sh
+# on the main Mac, in ~/.config/kikitori/config.json (next to remote_hosts), then restart the server
+"tailnet_logins": ["you@example.com"]
+# the server now also listens on ~/.config/kikitori/tailnet-8097.sock
+sudo tailscale serve --service=svc:kikitori --https=443 --yes unix:$HOME/.config/kikitori/tailnet-8097.sock
+```
+
+Then open `https://kikitori.<your-tailnet>.ts.net` on the phone (with Tailscale on) and add it to the Home Screen
+(Safari: Share → Add to Home Screen; Chrome: ⋮ → Add to Home screen): it opens full screen with its own icon.
+
+Only Tailscale (root) and your own account can open the socket (its folder is yours alone, 0700), and only requests
+Tailscale hands over for a listed login get in; Serve sets `Tailscale-User-Login` itself and drops one a device sends.
+Like a cookie, the login comes with every request from the phone, so other websites are kept out: changes need the
+page's own Origin, and other sites can only link to it. The secret still works through the socket, so the app on a
+laptop carries on as before.
+
+On a phone: tap a word for its dictionary entry (the video pauses; tap the word again or the picture to go on), tap
+the picture to show or hide the controls, drag along the bar to seek. Held upright, the picture sits at the top with
+the subtitles under it, sized to the screen. `tools/make_web_icons.py` makes the Home Screen icons from `web/icon.png`.
+
 ## Command line
 
 ```sh

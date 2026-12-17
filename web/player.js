@@ -3,6 +3,11 @@ const $ = (s) => document.querySelector(s);
 const video = $("#video"), stage = $("#stage"), player = $("#player"), jpEl = $("#jp"), enEl = $("#en"),
   romEl = $("#romaji"), popup = $("#popup"), overlay = $("#overlay");
 
+// Phones (no mouse): tap a word for the dictionary (it pauses; tap the picture to go on), tap the picture to show or
+// hide the controls, drag along the bar to seek. Held upright, the subtitles sit under the picture (layout()).
+const touch = matchMedia("(hover: none) and (pointer: coarse)").matches;
+player.classList.toggle("touch", touch);
+
 // ------------------------------------------------------------------ settings (per browser)
 const store = {
   get(k, d) { try { const v = localStorage.getItem(k); return v === null ? d : JSON.parse(v); } catch { return d; } },
@@ -73,8 +78,13 @@ const isFullscreen = () => !!document.fullscreenElement || appFullscreen;
 function fullscreen() {
   if (nativeApp) nativeApp.postMessage("toggleFullScreen");
   else if (document.fullscreenElement) document.exitFullscreen();
-  else stage.requestFullscreen();
+  else if (document.fullscreenEnabled) stage.requestFullscreen({ navigationUI: "hide" }).then(() => {
+    // a phone turns the picture sideways for full screen
+    if (touch && screen.orientation && screen.orientation.lock) screen.orientation.lock("landscape").catch(() => {});
+  }).catch(() => {});
 }
+// An iPhone has no full screen for a page (opened from the Home Screen, it fills the screen anyway)
+if (!nativeApp && !document.fullscreenEnabled) $("#fs").classList.add("hidden");
 
 // ------------------------------------------------------------------ event log
 // What happens in the player (keys, clicks, play/pause, full screen, video stalls, page freezes,
@@ -166,10 +176,26 @@ function closeEpisode() {
 function layout() {
   const W = stage.clientWidth, H = stage.clientHeight;
   const vw = video.videoWidth || 16, vh = video.videoHeight || 9;
+  // A phone held upright: the picture across the top, the subtitles in the space under it, sized to the screen's
+  // width instead of the (small) picture's height, and the controls always showing.
+  const below = touch && H > W;
+  player.classList.toggle("below", below);
+  if (below) {
+    const top = $(".topbar").offsetHeight, bottom = $(".bottombar").offsetHeight;
+    const h = Math.max(0, Math.min((vh * W) / vw, H - top - bottom - 180));
+    Object.assign(video.style, { top: `${top}px`, height: `${h}px`, bottom: "auto" });
+    Object.assign(overlay.style, { left: "0px", top: `${top + h}px`, width: `${W}px`,
+      height: `${Math.max(0, H - top - h - bottom)}px` });
+    document.documentElement.style.setProperty("--u", `${W * 0.0095}px`);
+    return;
+  }
+  Object.assign(video.style, { top: "", height: "", bottom: "" });
   const scale = Math.min(W / vw, H / vh);
   const w = vw * scale, h = vh * scale;
   Object.assign(overlay.style, { left: `${(W - w) / 2}px`, top: `${(H - h) / 2}px`, width: `${w}px`, height: `${h}px` });
   document.documentElement.style.setProperty("--u", `${h / 100}px`);
+  // how far the bottom controls reach into the picture: on a phone the subtitles rise above them while they show
+  player.style.setProperty("--lift", `${Math.max(0, $(".bottombar").offsetHeight - (H - h) / 2)}px`);
 }
 window.addEventListener("resize", layout);
 document.addEventListener("fullscreenchange", () => setTimeout(layout, 50));
@@ -289,13 +315,18 @@ function showPopup(el) {
   h += `<div class="foot"><a href="https://jisho.org/search/${q}" target="_blank" rel="noopener">Jisho ↗</a>
     <span class="dim">${l.spk ? esc(l.spk) + " · " : ""}${fmt(l.start)} · ${SRC_LABEL[l.src] || SRC_LABEL.speech}</span></div>`;
   popup.innerHTML = h;
+  popup.style.maxHeight = "";
   popup.classList.remove("hidden");
-  // place above the word, inside the screen
-  const r = el.getBoundingClientRect(), pr = popup.getBoundingClientRect(), S = stage.getBoundingClientRect();
+  // place above the word, else under it, inside the screen; on a short screen (a phone held sideways) it may cover
+  // the line, and a long entry scrolls
+  const S = stage.getBoundingClientRect();
+  if (popup.getBoundingClientRect().height > S.height - 32) popup.style.maxHeight = `${S.height - 32}px`;
+  const r = el.getBoundingClientRect(), pr = popup.getBoundingClientRect();
   let x = r.left + r.width / 2 - pr.width / 2;
   x = Math.max(16, Math.min(S.width - pr.width - 16, x));
   let y = r.top - pr.height - 14;
   if (y < 16) y = r.bottom + 14;
+  if (y + pr.height > S.height - 16) y = Math.max(16, S.height - 16 - pr.height);
   popup.style.left = `${x}px`; popup.style.top = `${y}px`;
 }
 
@@ -313,12 +344,14 @@ function playWord(j) {
 let hoverPaused = false, leaveTimer = null, pointerX = null, pointerY = null;
 const pointerMoved = (e) => e.clientX !== pointerX || e.clientY !== pointerY;
 document.addEventListener("mousemove", (e) => {
+  if (touch) return;
   const moved = pointerMoved(e);
   pointerX = e.clientX; pointerY = e.clientY;
   // a leave caused by the subtitles moving was ignored, so act on it once the mouse moves off them
   if (moved && (hoverPaused || popupOpen()) && !jpEl.contains(e.target) && !popup.contains(e.target)) maybeResume();
 }, true);
 jpEl.addEventListener("mouseenter", (e) => {
+  if (touch) return;
   clearTimeout(leaveTimer);
   if (!pointerMoved(e)) return;  // the line moved under a resting pointer
   if (opts.hoverPause && !video.paused && stopAt === null) { logEvent("hover pause"); video.pause(); hoverPaused = true; }
@@ -332,17 +365,42 @@ function maybeResume() {
     hoverPaused = false;
   }, 250);
 }
-jpEl.addEventListener("mouseleave", (e) => { if (pointerMoved(e)) maybeResume(); });
-popup.addEventListener("mouseleave", (e) => { if (pointerMoved(e)) maybeResume(); });
+jpEl.addEventListener("mouseleave", (e) => { if (!touch && pointerMoved(e)) maybeResume(); });
+popup.addEventListener("mouseleave", (e) => { if (!touch && pointerMoved(e)) maybeResume(); });
 popup.addEventListener("mouseenter", () => clearTimeout(leaveTimer));
 jpEl.addEventListener("mouseover", (e) => {
+  if (touch) return;
   const el = e.target.closest(".w");
   if (el && video.paused && !el.classList.contains("punct")) showPopup(el);
 });
 jpEl.addEventListener("click", (e) => {
   const el = e.target.closest(".w");
-  if (el && !el.classList.contains("punct")) { logEvent("click word", el.textContent); hoverPaused = false; playWord(+el.dataset.j); }
+  if (!el || el.classList.contains("punct")) return;
+  if (touch) {
+    // tap: that word's dictionary entry, with the video paused; tap the word again, or the picture, to go on
+    e.stopPropagation();
+    if (popupOpen() && hoverEl === el) return closeTapPopup();
+    logEvent("tap word", el.textContent);
+    if (!video.paused) {
+      video.pause(); tapPaused = true;
+      setTimeout(() => showPopup(el), 80);  // after pausing raises the subtitles, so it sits over the word
+    } else showPopup(el);
+    return;
+  }
+  logEvent("click word", el.textContent); hoverPaused = false; playWord(+el.dataset.j);
 });
+let tapPaused = false;
+function closeTapPopup() {
+  hidePopup();
+  if (tapPaused && video.paused) video.play();
+  tapPaused = false;
+}
+// a tap anywhere else on the player closes the word's entry (and goes on if the tap paused it)
+stage.addEventListener("click", (e) => {
+  if (!touch || !popupOpen() || popup.contains(e.target) || jpEl.contains(e.target)) return;
+  closeTapPopup();
+  if (!e.target.closest("#chrome button, #seek")) e.stopPropagation();  // only that: the controls stay as they were
+}, true);
 popup.addEventListener("click", (e) => {
   const b = e.target.closest(".play");
   if (b) { logEvent("click hear it"); hoverPaused = false; playWord(+b.dataset.j); }
@@ -365,7 +423,7 @@ function replayLine() {
   const i = curLine >= 0 ? curLine : lineAt(video.currentTime - 1);
   if (i >= 0) { jump(i); video.play(); }
 }
-function togglePlay() { stopAt = null; hoverPaused = false; if (video.paused) { hidePopup(); video.play(); } else video.pause(); }
+function togglePlay() { stopAt = null; hoverPaused = false; tapPaused = false; if (video.paused) { hidePopup(); video.play(); } else video.pause(); }
 function speed(d) {
   const steps = [0.5, 0.6, 0.75, 0.85, 1, 1.25];
   let k = steps.indexOf(opts.speed); if (k < 0) k = 4;
@@ -389,12 +447,44 @@ $("#back").onclick = leavePlayer;
 $("#speed").onclick = () => speed(opts.speed >= 1 ? -1 : 1);
 $("#help-btn").onclick = () => $("#help").classList.toggle("hidden");
 document.querySelectorAll(".tog").forEach((b) => b.addEventListener("click", () => toggle(b.dataset.opt)));
+// a finger can drag along the bar (seeks at most 5 times a second while dragging)
+$("#seek").addEventListener("pointerdown", (e) => {
+  if (e.pointerType === "mouse" || !video.duration) return;
+  const bar = e.currentTarget;
+  bar.setPointerCapture(e.pointerId);
+  let last = 0;
+  const to = (ev, now) => {
+    if (!now && performance.now() - last < 200) return;
+    last = performance.now();
+    const r = bar.getBoundingClientRect();
+    stopAt = null; video.currentTime = Math.max(0, Math.min(1, (ev.clientX - r.left) / r.width)) * video.duration;
+  };
+  to(e, true);
+  const move = (ev) => to(ev, false);
+  const done = (ev) => {
+    bar.removeEventListener("pointermove", move);
+    bar.removeEventListener("pointerup", done);
+    bar.removeEventListener("pointercancel", done);
+    if (ev.type === "pointerup") to(ev, true);
+    logEvent("drag seek bar", `to ${fmt(video.currentTime)}`);
+    wake();
+  };
+  bar.addEventListener("pointermove", move);
+  bar.addEventListener("pointerup", done);
+  bar.addEventListener("pointercancel", done);
+});
 $("#seek").addEventListener("click", (e) => {
   const r = e.currentTarget.getBoundingClientRect();
   stopAt = null; video.currentTime = ((e.clientX - r.left) / r.width) * video.duration;
   logEvent("click seek bar", `to ${fmt(video.currentTime)}`);
 });
-video.addEventListener("click", () => { logEvent("click video"); togglePlay(); });
+video.addEventListener("click", () => {
+  if (touch && !player.classList.contains("below")) {  // show or hide the controls
+    if (stage.classList.contains("idle") || video.paused) wake(); else stage.classList.add("idle");
+    return;
+  }
+  logEvent(touch ? "tap video" : "click video"); togglePlay();
+});
 
 document.addEventListener("keydown", (e) => {
   if (!ep || e.metaKey || e.ctrlKey || e.altKey) return;
@@ -415,9 +505,9 @@ let idleTimer;
 function wake() {
   stage.classList.remove("idle");
   clearTimeout(idleTimer);
-  idleTimer = setTimeout(() => { if (!video.paused) stage.classList.add("idle"); }, 2500);
+  idleTimer = setTimeout(() => { if (!video.paused) stage.classList.add("idle"); }, touch ? 4000 : 2500);
 }
-stage.addEventListener("mousemove", wake);
+if (!touch) stage.addEventListener("mousemove", wake);
 video.addEventListener("pause", () => { stage.classList.remove("idle"); $("#subs").classList.add("raised"); });
 video.addEventListener("play", () => { wake(); $("#subs").classList.remove("raised"); });
 
@@ -428,4 +518,5 @@ window.Player = { open: openEpisode, close: closeEpisode, isOpen: () => !!ep, pr
 document.querySelectorAll("#chrome button").forEach((b) => b.addEventListener("click", () => {
   logEvent("click", b.getAttribute("aria-label") || b.textContent.trim() || b.id);
   b.blur();
+  wake();
 }));

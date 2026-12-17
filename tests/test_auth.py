@@ -183,6 +183,8 @@ class SecretFileTest(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.dir = Path(tmp.name) / "kikitori"
+        self.addCleanup(setattr, server, "CONFIG", server.CONFIG)
+        server.CONFIG = Path(tmp.name) / "config.json"  # not this Mac's real settings (remote_hosts, tailnet_logins)
 
     def test_secret_file_is_private_and_new_each_run(self):
         self.dir.mkdir(mode=0o755)
@@ -281,6 +283,8 @@ class ProofTest(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.dir = Path(tmp.name)
+        self.addCleanup(setattr, server, "CONFIG", server.CONFIG)
+        server.CONFIG = self.dir / "config.json"
 
     def serve(self, servers):
         for httpd in servers:

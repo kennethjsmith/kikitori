@@ -10,8 +10,12 @@ import hashlib
 import hmac
 import json
 import mimetypes
+import os
 import re
 import socket
+import socketserver
+import stat
+import struct
 import threading
 import time
 import urllib.error
@@ -43,6 +47,24 @@ def remote_hosts() -> tuple[str, ...]:
         return ()
     return tuple(n.strip().lower() for n in names
                  if isinstance(n, str) and re.fullmatch(r"[A-Za-z0-9.-]+\.[A-Za-z0-9-]+", n.strip()))
+
+
+def tailnet_logins() -> frozenset[str]:
+    """Tailscale logins that may open Kikitori without the secret, from "tailnet_logins" in config.json. With any
+    listed (and a remote_hosts name), the server also listens on a unix socket in its private folder for Tailscale
+    Serve to hand requests to (`tailscale serve --service=svc:<name> --https=443 unix:<socket>`), so phones, which
+    can't fetch the secret over SSH, are signed in by their Tailscale login. See TailnetServer."""
+    try:
+        names = json.loads(CONFIG.read_text()).get("tailnet_logins") or []
+    except (OSError, ValueError, AttributeError):
+        return frozenset()
+    return frozenset(n.strip().lower() for n in names if isinstance(n, str) and re.fullmatch(r"[^\s@]+@[^\s@]+", n.strip()))
+
+
+def tailnet_socket(port: int, folder: Path = session.DIR) -> Path:
+    return folder / f"tailnet-{port}.sock"
+
+
 PROGRESS = ROOT / "data" / "progress.json"
 _progress_lock = threading.Lock()
 
@@ -289,6 +311,22 @@ class Handler(SimpleHTTPRequestHandler):
     def log_message(self, fmt, *args):
         pass
 
+    def address_string(self):
+        return "tailnet" if getattr(self.server, "via_tailnet", False) else super().address_string()
+
+    def parse_request(self):
+        self._body_read = False  # per request (_drain)
+        return super().parse_request()
+
+    def setup(self):
+        super().setup()
+        self._peer_uid = None
+        if getattr(self.server, "via_tailnet", False):
+            try:
+                self._peer_uid = peer_uid(self.connection)
+            except OSError:
+                pass
+
     def end_headers(self):
         if not self.path.startswith("/img/"):
             self.send_header("Cache-Control", "no-cache")
@@ -304,7 +342,19 @@ class Handler(SimpleHTTPRequestHandler):
         checking Host stops DNS rebinding, and checking Origin stops other sites' requests (a POST to
         /api/settings could otherwise point Jellyfin, and the saved API key, at someone else's server).
         file_page: also take a form from a local file (Origin "null"), which is how bin/kikitori signs a browser in.
-        A name in remote_hosts (HTTPS through a proxy on this Mac) counts as this app's own address too."""
+        A name in remote_hosts (HTTPS through a proxy on this Mac) counts as this app's own address too.
+        On the tailnet socket only a remote_hosts name is taken (that's all Tailscale Serve sends)."""
+        if getattr(self.server, "via_tailnet", False):
+            sent = (self.headers.get("Host") or "").lower()
+            host, _, hport = sent.rpartition(":")
+            name = sent if sent in self.server.remote_hosts else host if hport == "443" else ""
+            origin = self.headers.get("Origin")
+            self._remote = True
+            if name in self.server.remote_hosts and (origin is None or origin == f"https://{name}"):
+                return True
+            self._drain()
+            self.send_error(403)
+            return False
         port = str(self.server.server_address[1])
         sent = (self.headers.get("Host") or "").lower()
         host, _, hport = sent.rpartition(":")
@@ -325,8 +375,11 @@ class Handler(SimpleHTTPRequestHandler):
     def _signed_in(self) -> bool:
         """True if the request carries this run's secret (see session.py): in the X-Kikitori-Token header, or in
         the cookie, which the reply to a request with the header hands out. Other accounts on this Mac can reach
-        the port but can't read the secret, so everything except /api/ping needs it."""
+        the port but can't read the secret, so everything except /api/ping needs it.
+        On the tailnet socket, a request Tailscale passed on for a listed login is signed in too (_tailnet_login)."""
         self._give_cookie = False
+        if self._tailnet_login():
+            return True
         cookies = [v for k, _, v in (c.strip().partition("=") for c in (self.headers.get("Cookie") or "").split(";"))
                    if k == session.COOKIE]
         if any(self._is_token(v) for v in cookies):
@@ -336,13 +389,46 @@ class Handler(SimpleHTTPRequestHandler):
             return True
         return False
 
+    def _tailnet_login(self) -> bool:
+        """True for a request on the tailnet socket that tailscaled (root) handed over for a login in
+        tailnet_logins. Serve sets Tailscale-User-Login for the person whose device asked and drops one a device
+        sent itself; this account's own programs could write any header, so only root's connections count.
+        Like a cookie, the login rides along on every request from the phone, so other websites are kept out:
+        changes need this page's own Origin, and other sites may only link to it (a top-level page load)."""
+        if not getattr(self.server, "via_tailnet", False) or getattr(self, "_peer_uid", None) != self.server.tailscale_uid:
+            return False
+        login = (self.headers.get("Tailscale-User-Login") or "").strip().lower()
+        if not login or login not in self.server.tailnet_logins:
+            return False
+        if self.command not in ("GET", "HEAD") and self.headers.get("Origin") is None:
+            return False
+        site = (self.headers.get("Sec-Fetch-Site") or "").lower()
+        if site == "cross-site" and not (self.command == "GET" and self.headers.get("Sec-Fetch-Mode") == "navigate"
+                                         and self.headers.get("Sec-Fetch-Dest") in ("document", None)):
+            return False
+        return True
+
+    def _drain(self):
+        """Read a small request body before refusing, so the client (or the proxy in between) gets the answer
+        instead of a connection closed while it was still sending."""
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            n = 0
+        if 0 < n <= 1 << 16 and not getattr(self, "_body_read", False):
+            self._body_read = True
+            self.rfile.read(n)
+
     def _refuse(self):
+        self._drain()
         path = urllib.parse.urlparse(self.path).path
         if path.startswith(("/api/", "/video/", "/img/")) or self.command != "GET":
             return self._json({"error": "This request needs the Kikitori server's secret for this run"}, 401)
         page = ("<!DOCTYPE html><meta charset=utf-8><title>Kikitori</title><body style='font:15px -apple-system,"
                 "sans-serif;background:#0d0f14;color:#9aa3b5;display:grid;place-items:center;height:90vh'>"
-                "<p>Open Kikitori from the Kikitori app, or with <code>bin/kikitori</code>.</p>").encode()
+                + ("<p>Open Kikitori from a device signed in to Tailscale with a login Kikitori lets in "
+                   "(<code>tailnet_logins</code>).</p>" if getattr(self.server, "via_tailnet", False) else
+                   "<p>Open Kikitori from the Kikitori app, or with <code>bin/kikitori</code>.</p>")).encode()
         self.send_response(401)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(page)))
@@ -356,6 +442,7 @@ class Handler(SimpleHTTPRequestHandler):
             n = min(int(self.headers.get("Content-Length") or 0), 4096)
         except ValueError:
             n = 0
+        self._body_read = True
         form = urllib.parse.parse_qs(self.rfile.read(n).decode("utf-8", "replace")) if n > 0 else {}
         if not self._is_token((form.get("token") or [None])[0]):
             return self._refuse()
@@ -368,6 +455,7 @@ class Handler(SimpleHTTPRequestHandler):
         self.wfile.write(page)
 
     def _body(self):
+        self._body_read = True
         n = int(self.headers.get("Content-Length") or 0)
         return json.loads(self.rfile.read(n) or b"{}") if n else {}
 
@@ -563,6 +651,58 @@ class V6Server(ThreadingHTTPServer):
     address_family = socket.AF_INET6
 
 
+SOL_LOCAL, LOCAL_PEERCRED = 0, 0x001  # macOS: who is on the other end of a unix socket
+
+
+def peer_uid(sock) -> int:
+    raw = sock.getsockopt(SOL_LOCAL, LOCAL_PEERCRED, 76)  # struct xucred: version, uid, ngroups, groups[16]
+    return struct.unpack_from("=II", raw)[1]
+
+
+class TailnetServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    """The way in for Tailscale Serve: a unix socket in Kikitori's private folder (0700), so the Mac's other
+    accounts can't open it, and a hang-up for any peer but root (tailscaled) and this account. Requests here
+    answer only to the remote_hosts names, and a listed Tailscale login stands in for the secret
+    (Handler._tailnet_login); the secret works too, which is how the Kikitori app on another Mac gets in."""
+    daemon_threads = True
+    via_tailnet = True
+    tailscale_uid = 0  # tailscaled runs as root
+
+    def __init__(self, path: Path, token: str, remote: tuple[str, ...], logins: frozenset[str]):
+        self.token, self.remote_hosts, self.tailnet_logins = token, remote, logins
+        super().__init__(str(path), Handler)
+        os.chmod(path, 0o600)
+
+    def verify_request(self, request, client_address):
+        try:
+            return peer_uid(request) in (self.tailscale_uid, os.getuid())
+        except OSError:
+            return False
+
+
+def open_tailnet(port: int, token: str, remote: tuple[str, ...], logins: frozenset[str],
+                 folder: Path = session.DIR) -> TailnetServer:
+    """The tailnet socket for this port, replacing one a stopped server left behind (never anything else)."""
+    path = tailnet_socket(port, session.private_dir(folder))
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        pass
+    else:
+        if not stat.S_ISSOCK(st.st_mode):
+            raise OSError(errno.EEXIST, f"{path} is in the way (not a socket)")
+        probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            probe.connect(str(path))
+        except (ConnectionRefusedError, FileNotFoundError):
+            path.unlink(missing_ok=True)
+        else:
+            raise OSError(errno.EADDRINUSE, f"something is already answering on {path}")
+        finally:
+            probe.close()
+    return TailnetServer(path, token, remote, logins)
+
+
 def make_server(port: int, token: str, host: str = "127.0.0.1", remote: tuple[str, ...] = ()) -> ThreadingHTTPServer:
     httpd = (V6Server if ":" in host else ThreadingHTTPServer)((host, port), Handler)
     httpd.token = token
@@ -593,6 +733,12 @@ def start(port: int, folder: Path = session.DIR) -> list[ThreadingHTTPServer]:
     for httpd in servers:
         httpd.token = token
         httpd.remote_hosts = remote
+    logins = tailnet_logins()
+    if remote and logins:
+        try:
+            servers.append(open_tailnet(port, token, remote, logins, folder))
+        except OSError as e:  # the Mac and the Air carry on without it
+            print(f"Kikitori: no tailnet socket: {e}", flush=True)
     return servers
 
 
@@ -602,11 +748,16 @@ def main():
     ap.add_argument("--port", type=int, default=8097)
     a = ap.parse_args()
     mimetypes.add_type("text/javascript", ".js")
+    mimetypes.add_type("application/manifest+json", ".webmanifest")
     servers = start(a.port)
     QUEUE = Queue()
     print(f"Kikitori: http://localhost:{a.port} (secret in {session.token_file(a.port)})", flush=True)
     for name in servers[0].remote_hosts:
         print(f"Kikitori: also answering as https://{name} (remote_hosts in {CONFIG})", flush=True)
+    for httpd in servers:
+        if getattr(httpd, "via_tailnet", False):
+            print(f"Kikitori: tailnet socket {httpd.server_address} for {len(httpd.tailnet_logins)} login(s)",
+                  flush=True)
     for httpd in servers[1:]:
         threading.Thread(target=httpd.serve_forever, daemon=True).start()
     servers[0].serve_forever()

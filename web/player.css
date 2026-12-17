@@ -80,7 +80,7 @@ button { font: inherit; color: inherit; background: none; border: 0; cursor: poi
 /* ---------------------------------------------------------------- word popup */
 #popup { position: absolute; z-index: 30; width: min(420px, calc(100vw - 32px)); background: rgba(20,23,31,.97);
   border: 1px solid #343a4b; border-radius: 14px; padding: 16px 18px 14px; box-shadow: 0 18px 50px rgba(0,0,0,.6);
-  font-size: 15px; pointer-events: auto; }
+  font-size: 15px; pointer-events: auto; overflow-y: auto; overscroll-behavior: contain; }
 #popup .head { display: flex; align-items: baseline; gap: 12px; }
 #popup .word { font-family: var(--jp-font); font-size: 30px; font-weight: 700; line-height: 1.3; }
 #popup .word rt { font-size: 13px; color: var(--dim); }
@@ -142,3 +142,42 @@ button { font: inherit; color: inherit; background: none; border: 0; cursor: poi
 [data-tip]:hover::after { opacity: 1; transform: translateX(-50%); transition-delay: .8s; }
 #fs[data-tip]::after { left: auto; right: 0; transform: translateY(4px); }
 #fs[data-tip]:hover::after { transform: none; }
+
+/* ---------------------------------------------------------------- phones (player.js sets .touch and .below) */
+.tb-break { display: none; }
+#player.touch { -webkit-tap-highlight-color: transparent; }
+#player.touch #stage { touch-action: manipulation; }
+#player.touch #jp { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+#player.touch [data-opt="hoverPause"], #player.touch #help-btn, #player.touch .topbar .spacer { display: none; }
+#player.touch [data-tip]::after { display: none; }
+/* top: back, title and the switches (upright: the switches on a second row) */
+#player.touch .topbar { padding: max(8px, env(safe-area-inset-top)) max(10px, env(safe-area-inset-right)) 24px
+  max(10px, env(safe-area-inset-left)); row-gap: 2px; }
+#player.below .tb-break { display: block; flex-basis: 100%; height: 0; }  /* upright: switches on a second row */
+#player.touch #ep-title { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#player.touch .topbar button { padding: 7px 10px; }
+/* bottom: time, the bar and the length on one row; the buttons centred under it, full screen at the right; all big
+   enough for a thumb */
+#player.touch .bottombar { display: grid; grid-template-columns: minmax(46px, auto) 1fr repeat(5, 46px) 1fr minmax(46px, auto);
+  align-items: center; column-gap: 4px; row-gap: 2px; padding: 22px max(10px, env(safe-area-inset-right))
+  max(8px, env(safe-area-inset-bottom)) max(10px, env(safe-area-inset-left)); }
+#player.touch #time { grid-area: 1 / 1; text-align: left; }
+#player.touch #seek, #player.touch #seek:hover { grid-area: 1 / 2 / 2 / 9; height: 6px; margin: 0 8px; touch-action: none; }
+#player.touch #seek::before { content: ""; position: absolute; left: -6px; right: -6px; top: -16px; bottom: -16px; }
+#player.touch #dur { grid-area: 1 / 9; text-align: right; }
+#player.touch #prev-line { grid-area: 2 / 3; }
+#player.touch #play { grid-area: 2 / 4; }
+#player.touch #next-line { grid-area: 2 / 5; }
+#player.touch #replay-line { grid-area: 2 / 6; }
+#player.touch .bottombar [data-opt="lineStop"] { grid-area: 2 / 7; }
+#player.touch #fs { grid-area: 2 / 9; justify-self: end; }
+#player.touch .bottombar button.icon { width: 46px; height: 42px; }
+#player.touch .bottombar button.icon svg { width: 24px; height: 24px; }
+/* sideways, with the controls showing: the subtitles move up out of their way (--lift from layout()) */
+#player.touch #subs { transition: bottom .2s ease; }
+#player.touch:not(.below) #stage:not(.idle) #subs { bottom: calc(var(--lift, 0px) + var(--u) * 2); }
+/* held upright: picture at the top, subtitles under it (sized by layout()), controls always showing */
+#player.below #stage.idle #chrome { opacity: 1; pointer-events: auto; }
+#player.below .topbar { background: #000; padding-bottom: 8px; }
+#player.below .bottombar { background: #000; padding-top: 10px; }
+#player.below #subs, #player.below #subs.raised { top: calc(var(--u) * 8); bottom: auto; }
