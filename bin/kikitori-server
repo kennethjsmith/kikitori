@@ -1,0 +1,16 @@
+#!/bin/zsh
+# Start Kikitori's server in the background if it isn't running. The app on another Mac runs this over SSH
+# (README → Watching from another Mac): the server gets its own session, so it keeps going after SSH closes.
+# Exit 0 once the server answers; prints only problems.
+cd "${0:A:h}/.." || exit 1
+PORT=8097
+up() { /usr/bin/curl -sf -o /dev/null --max-time 2 "http://localhost:$PORT/api/ping"; }
+up && exit 0
+mkdir -p logs
+print "$(date '+%Y-%m-%d %H:%M:%S') [ssh] starting server" >> logs/server.log
+/usr/bin/python3 -c 'import subprocess, sys
+subprocess.Popen(sys.argv[1:], stdin=subprocess.DEVNULL, stdout=open("logs/server.log", "a"),
+                 stderr=subprocess.STDOUT, start_new_session=True)' /opt/homebrew/bin/uv run python -m kikitori.server --port $PORT
+for i in {1..120}; do up && exit 0; sleep 0.25; done
+print -u2 "Kikitori's server didn't start; see logs/server.log in $PWD"
+exit 1

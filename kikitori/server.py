@@ -30,6 +30,19 @@ IMG_CACHE = ROOT / "data" / "cache" / "images"
 
 QUEUE: Queue | None = None
 LOCAL_HOSTS = ("localhost", "127.0.0.1")
+CONFIG = Path.home() / ".config" / "kikitori" / "config.json"
+
+
+def remote_hosts() -> tuple[str, ...]:
+    """Names this server also answers to, from "remote_hosts" in ~/.config/kikitori/config.json: an HTTPS address
+    that a proxy you run on this Mac (Tailscale Serve, for example) hands to localhost:<port>, so the app on
+    another Mac can open it. Requests through it still need this run's secret."""
+    try:
+        names = json.loads(CONFIG.read_text()).get("remote_hosts") or []
+    except (OSError, ValueError, AttributeError):
+        return ()
+    return tuple(n.strip().lower() for n in names
+                 if isinstance(n, str) and re.fullmatch(r"[A-Za-z0-9.-]+\.[A-Za-z0-9-]+", n.strip()))
 PROGRESS = ROOT / "data" / "progress.json"
 _progress_lock = threading.Lock()
 
@@ -281,19 +294,26 @@ class Handler(SimpleHTTPRequestHandler):
             self.send_header("Cache-Control", "no-cache")
         if getattr(self, "_give_cookie", False):
             self._give_cookie = False
-            self.send_header("Set-Cookie", f"{session.COOKIE}={self.server.token}; Path=/; HttpOnly; SameSite=Strict")
+            secure = "; Secure" if getattr(self, "_remote", False) else ""
+            self.send_header("Set-Cookie",
+                             f"{session.COOKIE}={self.server.token}; Path=/; HttpOnly; SameSite=Strict{secure}")
         super().end_headers()
 
     def _local_only(self, file_page=False) -> bool:
         """Answer only this app's own pages. Any website can make the browser send requests to localhost:
         checking Host stops DNS rebinding, and checking Origin stops other sites' requests (a POST to
         /api/settings could otherwise point Jellyfin, and the saved API key, at someone else's server).
-        file_page: also take a form from a local file (Origin "null"), which is how bin/kikitori signs a browser in."""
+        file_page: also take a form from a local file (Origin "null"), which is how bin/kikitori signs a browser in.
+        A name in remote_hosts (HTTPS through a proxy on this Mac) counts as this app's own address too."""
         port = str(self.server.server_address[1])
-        host, _, hport = (self.headers.get("Host") or "").rpartition(":")
+        sent = (self.headers.get("Host") or "").lower()
+        host, _, hport = sent.rpartition(":")
         origin = self.headers.get("Origin")
-        ok_origins = {f"http://{h}:{port}" for h in LOCAL_HOSTS} | ({"null"} if file_page else set())
-        if host in LOCAL_HOSTS and hport == port and (origin is None or origin in ok_origins):
+        remote = getattr(self.server, "remote_hosts", ())
+        ok_origins = ({f"http://{h}:{port}" for h in LOCAL_HOSTS} | {f"https://{h}" for h in remote}
+                      | ({"null"} if file_page else set()))
+        self._remote = sent in remote or (host in remote and hport == "443")
+        if ((host in LOCAL_HOSTS and hport == port) or self._remote) and (origin is None or origin in ok_origins):
             return True
         self.send_error(403)
         return False
@@ -543,9 +563,10 @@ class V6Server(ThreadingHTTPServer):
     address_family = socket.AF_INET6
 
 
-def make_server(port: int, token: str, host: str = "127.0.0.1") -> ThreadingHTTPServer:
+def make_server(port: int, token: str, host: str = "127.0.0.1", remote: tuple[str, ...] = ()) -> ThreadingHTTPServer:
     httpd = (V6Server if ":" in host else ThreadingHTTPServer)((host, port), Handler)
     httpd.token = token
+    httpd.remote_hosts = remote
     return httpd
 
 
@@ -568,8 +589,10 @@ def start(port: int, folder: Path = session.DIR) -> list[ThreadingHTTPServer]:
         for httpd in servers:
             httpd.server_close()
         raise
+    remote = remote_hosts()
     for httpd in servers:
         httpd.token = token
+        httpd.remote_hosts = remote
     return servers
 
 
@@ -582,6 +605,8 @@ def main():
     servers = start(a.port)
     QUEUE = Queue()
     print(f"Kikitori: http://localhost:{a.port} (secret in {session.token_file(a.port)})", flush=True)
+    for name in servers[0].remote_hosts:
+        print(f"Kikitori: also answering as https://{name} (remote_hosts in {CONFIG})", flush=True)
     for httpd in servers[1:]:
         threading.Thread(target=httpd.serve_forever, daemon=True).start()
     servers[0].serve_forever()

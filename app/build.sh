@@ -1,11 +1,12 @@
 #!/bin/zsh
 # Build "Kikitori.app", install it to ~/Applications, and add it to the Dock (once).
+# KIKITORI_APP_DIR=<folder>: build into that folder instead, for another Mac (no install, no Dock).
 set -e
 APPDIR="${0:A:h}"   # resolve before cd: a relative $0 would resolve against the new folder
 PROJECT="${APPDIR:h}"
 cd "$APPDIR"
 OUT="build/Kikitori.app"
-DEST="$HOME/Applications/Kikitori.app"
+DEST="${KIKITORI_APP_DIR:-$HOME/Applications}/Kikitori.app"
 
 rm -rf build && mkdir -p "$OUT/Contents/MacOS" "$OUT/Contents/Resources"
 
@@ -41,9 +42,10 @@ cat > "$OUT/Contents/Info.plist" <<EOF
 EOF
 
 codesign --force --sign - "$OUT" >/dev/null 2>&1 || true
-mkdir -p "$HOME/Applications"
+mkdir -p "${DEST:h}"
 rm -rf "$DEST" && cp -R "$OUT" "$DEST"
 echo "installed: $DEST"
+[[ -n ${KIKITORI_APP_DIR:-} ]] && exit 0
 
 # Dock (only if it isn't there yet)
 if ! defaults read com.apple.dock persistent-apps 2>/dev/null | grep -q "Kikitori.app"; then

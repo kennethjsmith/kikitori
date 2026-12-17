@@ -109,6 +109,42 @@ class AuthTest(unittest.TestCase):
         code, _, _ = self.request("GET", "/api/ping", {"Host": "evil.example:%d" % self.port})
         self.assertEqual(code, 403)
 
+    def test_a_remote_address_works_only_when_configured_and_still_needs_the_secret(self):
+        name = "kikitori.example.ts.net"
+        remote = {"Host": name, "Origin": f"https://{name}"}
+        code, _, _ = self.request("GET", "/api/ping", {"Host": name})
+        self.assertEqual(code, 403)  # not configured: refused like any other name
+        self.httpd.remote_hosts = (name,)
+        for host in (name, f"{name}:443", name.upper()):
+            code, _, _ = self.request("GET", "/api/ping", {"Host": host})
+            self.assertEqual(code, 200, host)
+        code, _, _ = self.request("GET", "/api/ping", {"Host": f"{name}:8097"})
+        self.assertEqual(code, 403)
+        code, _, _ = self.request("GET", "/api/episodes", {"Host": name})
+        self.assertEqual(code, 401)
+        code, cookie, _ = self.request("GET", "/", {**remote, "X-Kikitori-Token": TOKEN})
+        self.assertEqual(code, 200)
+        self.assertIn("; Secure", cookie)  # it only ever goes back over HTTPS
+        code, _, _ = self.request("POST", "/api/log", {**remote, "X-Kikitori-Token": TOKEN}, b"{}")
+        self.assertEqual(code, 200)
+        # other sites still can't send requests through it, and the local address keeps a plain cookie
+        for origin in ("https://example.com", f"http://{name}", f"https://{name}.example.com", "null"):
+            code, _, _ = self.request("POST", "/api/log", {"Host": name, "Origin": origin, "X-Kikitori-Token": TOKEN},
+                                      b"{}")
+            self.assertEqual(code, 403, origin)
+        code, cookie, _ = self.request("GET", "/", {"X-Kikitori-Token": TOKEN})
+        self.assertNotIn("Secure", cookie)
+
+    def test_remote_hosts_setting_takes_only_plain_names(self):
+        config = self.tmp / "config.json"
+        self.addCleanup(setattr, server, "CONFIG", server.CONFIG)
+        server.CONFIG = config
+        self.assertEqual(server.remote_hosts(), ())
+        config.write_text(json.dumps({"remote_hosts": ["Kikitori.Example.ts.net", "bad host", "x/y.z", 3, "local"]}))
+        self.assertEqual(server.remote_hosts(), ("kikitori.example.ts.net",))
+        config.write_text("not json")
+        self.assertEqual(server.remote_hosts(), ())
+
     def test_server_without_a_secret_refuses_everything(self):
         self.httpd.token = ""
         for headers in ({}, {"X-Kikitori-Token": ""}, {"Cookie": f"{session.COOKIE}="}):

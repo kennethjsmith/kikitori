@@ -55,6 +55,27 @@ Kikitori's server wasn't running. Scripts can check first: `uv run python -m kik
 cookies ignore ports, so on a shared Mac the app is the safer way to watch. The saved API key is only ever sent to the Jellyfin address it was saved
 with: to change the address in Settings, paste the key again.
 
+### Watching from another Mac
+
+The app on a second Mac (a laptop) can open the server on your main Mac, where the episodes, the queue and Jellyfin
+are, instead of running its own. You need SSH from the laptop to the main Mac (for example Tailscale SSH) and an
+HTTPS address on the main Mac that hands requests to its `localhost:8097`, such as a Tailscale Service:
+
+```sh
+# on the main Mac
+tailscale serve --service=svc:kikitori --https=443 http://127.0.0.1:8097
+# then in ~/.config/kikitori/config.json add  "remote_hosts": ["kikitori.<your-tailnet>.ts.net"]  and restart the server
+
+# on the laptop: build the app with KIKITORI_APP_DIR=<folder> app/build.sh, copy it over, then
+defaults write com.ken.studyplayer server https://kikitori.<your-tailnet>.ts.net
+defaults write com.ken.studyplayer sshHost <the main Mac's SSH name>
+# remoteProject: where the repo is on the main Mac, relative to its home (default Documents/workspace/kikitori)
+```
+
+The server answers that name only when it's in `remote_hosts`, and still needs the secret: the laptop's app reads it
+from the main Mac over SSH each time the server starts, and keeps it only in memory. If the server isn't running, the
+app starts it over SSH (`bin/kikitori-server`). `Kikitori --check` says whether the server answers, without a window.
+
 ## Command line
 
 ```sh
