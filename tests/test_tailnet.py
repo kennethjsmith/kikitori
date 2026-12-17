@@ -21,7 +21,9 @@ from kikitori import jellyfin, server, session
 TOKEN = "this-runs-secret-0123456789"
 NAME = "kikitori.example.ts.net"
 LOGIN = "someone@example.com"
-OWN = {"Host": NAME, "Tailscale-User-Login": LOGIN}
+# what Tailscale Serve sends a unix socket (ipn/ipnlocal/serve.go): Host is "localhost", the name asked for is in
+# X-Forwarded-Host, and the login of the person whose device asked is in Tailscale-User-Login
+OWN = {"Host": "localhost", "X-Forwarded-Host": NAME, "Tailscale-User-Login": LOGIN}
 
 
 class UnixConnection(HTTPConnection):
@@ -66,12 +68,16 @@ class TailnetTest(unittest.TestCase):
             self.assertIsNone(cookie, path)  # the login comes with every request; no cookie to steal
         code, _, _ = self.request("POST", "/api/log", {**OWN, "Origin": f"https://{NAME}"}, b"{}")
         self.assertEqual(code, 200)
-        code, _, _ = self.request("GET", "/", {**OWN, "Host": f"{NAME}:443", "Tailscale-User-Login": LOGIN.upper()})
+        code, _, _ = self.request("GET", "/", {**OWN, "X-Forwarded-Host": f"{NAME}:443", "Tailscale-User-Login": LOGIN.upper()})
+        self.assertEqual(code, 200)
+        code, _, _ = self.request("GET", "/", {"Host": NAME, "Tailscale-User-Login": LOGIN})  # a proxy that keeps Host
         self.assertEqual(code, 200)
 
     def test_other_logins_and_none_are_refused(self):
         for login in (None, "", "other@example.com", LOGIN + "x", "x" + LOGIN):
-            headers = {"Host": NAME} if login is None else {"Host": NAME, "Tailscale-User-Login": login}
+            headers = {"Host": "localhost", "X-Forwarded-Host": NAME}
+            if login is not None:
+                headers["Tailscale-User-Login"] = login
             code, _, body = self.request("GET", "/api/episodes", headers)
             self.assertEqual(code, 401, login)
             code, _, body = self.request("GET", "/", headers)
@@ -91,15 +97,20 @@ class TailnetTest(unittest.TestCase):
         threading.Thread(target=httpd.serve_forever, daemon=True).start()
         self.addCleanup(httpd.server_close)
         self.addCleanup(httpd.shutdown)
-        c = HTTPConnection("127.0.0.1", httpd.server_address[1], timeout=10)
-        c.request("GET", "/api/episodes", headers=OWN)
-        self.assertEqual(c.getresponse().status, 401)
-        c.close()
+        port = httpd.server_address[1]
+        for headers in ({"Host": NAME, "Tailscale-User-Login": LOGIN},
+                        {"Host": f"localhost:{port}", "X-Forwarded-Host": NAME, "Tailscale-User-Login": LOGIN}):
+            c = HTTPConnection("127.0.0.1", port, timeout=10)
+            c.request("GET", "/api/episodes", headers=headers)
+            self.assertEqual(c.getresponse().status, 401, headers)
+            c.close()
 
     def test_only_the_tailnet_name_is_answered(self):
         for host in ("localhost", "127.0.0.1:8097", f"{NAME}:8097", "evil.example", f"{NAME}.evil.example", ""):
-            code, _, _ = self.request("GET", "/api/episodes", {**OWN, "Host": host})
+            code, _, _ = self.request("GET", "/api/episodes", {**OWN, "X-Forwarded-Host": host})
             self.assertEqual(code, 403, host)
+        code, _, _ = self.request("GET", "/api/episodes", {"Host": "localhost", "Tailscale-User-Login": LOGIN})
+        self.assertEqual(code, 403)  # no name at all
 
     def test_other_websites_cant_use_the_login(self):
         # changes: only from this page (its Origin); a POST with no Origin isn't from a browser page either
@@ -124,7 +135,7 @@ class TailnetTest(unittest.TestCase):
             self.assertEqual(code, 200, site)
 
     def test_browser_sign_in_form_isnt_taken_here(self):
-        code, _, _ = self.request("POST", "/session", {"Host": NAME, "Origin": "null",
+        code, _, _ = self.request("POST", "/session", {"Host": "localhost", "X-Forwarded-Host": NAME, "Origin": "null",
                                                        "Content-Type": "application/x-www-form-urlencoded"},
                                   f"token={TOKEN}".encode())
         self.assertEqual(code, 403)

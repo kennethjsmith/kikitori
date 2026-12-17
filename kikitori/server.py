@@ -343,9 +343,10 @@ class Handler(SimpleHTTPRequestHandler):
         /api/settings could otherwise point Jellyfin, and the saved API key, at someone else's server).
         file_page: also take a form from a local file (Origin "null"), which is how bin/kikitori signs a browser in.
         A name in remote_hosts (HTTPS through a proxy on this Mac) counts as this app's own address too.
-        On the tailnet socket only a remote_hosts name is taken (that's all Tailscale Serve sends)."""
+        On the tailnet socket only a remote_hosts name is taken. Tailscale Serve sends a socket "Host: localhost"
+        and the name the phone asked for in X-Forwarded-Host, which it sets itself (replacing any a device sent)."""
         if getattr(self.server, "via_tailnet", False):
-            sent = (self.headers.get("Host") or "").lower()
+            sent = (self.headers.get("X-Forwarded-Host") or self.headers.get("Host") or "").strip().lower()
             host, _, hport = sent.rpartition(":")
             name = sent if sent in self.server.remote_hosts else host if hport == "443" else ""
             origin = self.headers.get("Origin")
